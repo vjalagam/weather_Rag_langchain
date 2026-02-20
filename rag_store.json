@@ -1,0 +1,21 @@
+{
+  "city_normalization": {
+    "aliases": {
+      "charlotte": {
+        "display_name": "Charlotte, US",
+        "query": "Charlotte,US"
+      },
+      "marvin, nc": {
+        "display_name": "Marvin, NC, US",
+        "query": "Marvin,US"
+      }
+    }
+  },
+  "user_preferences": {
+    "units": "F",
+    "temp_alert_below": 40,
+    "temp_alert_above": 95,
+    "wind_alert_mph": 25,
+    "include_humidity": true
+  }
+}

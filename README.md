@@ -22,3 +22,4 @@ The agent uses a graph with the following nodes:
 - `agent`: Determines if a weather tool call is needed.
 - `tools`: Executes the `get_weather` tool.
 - `model`: Processes weather data into a final report.
+# weather_Rag_langchain

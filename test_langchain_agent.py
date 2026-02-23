@@ -4,6 +4,7 @@ import requests
 import asyncio
 import json
 from datetime import datetime
+from collections import defaultdict
 from dotenv import load_dotenv
 from telegram import Bot
 from google.auth.transport.requests import Request
@@ -14,14 +15,18 @@ from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.tools import tool
 from langchain_core.prompts import ChatPromptTemplate
 
-# Load environment variables
+# Load environment variables from a local .env file (kept out of git)
 load_dotenv()
 
-# Configuration - Load from environment variables
+# Basic configuration (loaded from environment variables)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+
+# Lightweight local “RAG store” (JSON file) used for:
+# - City name normalization (e.g. "marvin, nc" -> "Marvin,US")
+# - User preferences (units, alert thresholds)
 RAG_STORE_PATH = os.getenv("RAG_STORE_PATH", "rag_store.json")
 
 # Google Sheets API setup
@@ -41,6 +46,8 @@ def validate_credentials():
 telegram_bot = None
 
 def load_rag_store():
+    # Reads rag_store.json (or whatever RAG_STORE_PATH points to).
+    # If the file is missing or invalid JSON, we continue with empty defaults.
     try:
         with open(RAG_STORE_PATH, "r") as f:
             return json.load(f)
@@ -49,6 +56,9 @@ def load_rag_store():
         return {}
 
 def normalize_city(raw_city: str, rag_store: dict):
+    # Converts a city string from the Google Sheet into:
+    # - query string for OpenWeather
+    # - display name for Telegram
     city = (raw_city or "").strip()
     key = city.lower()
     aliases = rag_store.get("city_normalization", {}).get("aliases", {})
@@ -60,6 +70,7 @@ def normalize_city(raw_city: str, rag_store: dict):
     return city, city
 
 def get_user_preferences(rag_store: dict):
+    # Pull user settings from rag_store.json. These control message formatting.
     prefs = rag_store.get("user_preferences", {})
     units = str(prefs.get("units", "C")).upper()
     if units not in {"C", "F"}:
@@ -72,7 +83,97 @@ def get_user_preferences(rag_store: dict):
         "include_humidity": bool(prefs.get("include_humidity", False)),
     }
 
+def get_forecast_settings(rag_store: dict):
+    # Forecast settings are optional. When enabled, we call OpenWeather /forecast
+    # (5-day max) and summarize it into a few daily lines.
+    settings = rag_store.get("forecast", {})
+    enabled = bool(settings.get("enabled", False))
+    raw_cities = settings.get("cities", [])
+    cities = [str(c).strip().lower() for c in raw_cities if str(c).strip()]
+    days = settings.get("days", 2)
+    try:
+        days = int(days)
+    except Exception:
+        days = 2
+    if days < 1:
+        days = 1
+    if days > 5:
+        days = 5
+    return {"enabled": enabled, "cities": set(cities), "days": days}
+
+def get_scheduling_settings(rag_store: dict):
+    # scheduling settings control the frequency of updates.
+    settings = rag_store.get("scheduling", {})
+    interval_hours = settings.get("interval_hours", 1)
+    try:
+        interval_hours = float(interval_hours)
+    except Exception:
+        interval_hours = 1.0
+    
+    # Floor at 0.0002 hours (~1 second) for safety, though typically expect 1+
+    if interval_hours < 0.0002:
+        interval_hours = 0.0002
+    return {"interval_hours": interval_hours}
+
+def fetch_5day_forecast(query_city: str):
+    # OpenWeather 5-day forecast endpoint (3-hour increments)
+    url = f"https://api.openweathermap.org/data/2.5/forecast?q={query_city}&appid={OPENWEATHER_API_KEY}&units=metric"
+    return requests.get(url, timeout=15)
+
+def summarize_5day_forecast(forecast_json: dict, units: str, days: int):
+    # Groups the 3-hour forecast into per-day min/max and “most common” description.
+    """Summarize OpenWeather 5-day/3-hour forecast into per-day min/max and a simple description."""
+    buckets = defaultdict(lambda: {"temps": [], "descs": defaultdict(int)})
+    items = forecast_json.get("list", [])
+    for item in items:
+        dt_txt = item.get("dt_txt")
+        if not dt_txt:
+            continue
+        try:
+            day_key = datetime.strptime(dt_txt, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d")
+        except Exception:
+            continue
+
+        main = item.get("main", {})
+        if "temp" in main:
+            try:
+                buckets[day_key]["temps"].append(float(main["temp"]))
+            except Exception:
+                pass
+
+        weather = (item.get("weather") or [{}])[0]
+        desc = weather.get("description")
+        if desc:
+            buckets[day_key]["descs"][desc] += 1
+
+    lines = []
+    for day_key in sorted(buckets.keys()):
+        if len(lines) >= days:
+            break
+        temps = buckets[day_key]["temps"]
+        if not temps:
+            continue
+        low_c = min(temps)
+        high_c = max(temps)
+
+        if units == "F":
+            low = low_c * 9.0 / 5.0 + 32.0
+            high = high_c * 9.0 / 5.0 + 32.0
+            t = f"{low:.0f}–{high:.0f}°F"
+        else:
+            t = f"{low_c:.0f}–{high_c:.0f}°C"
+
+        descs = buckets[day_key]["descs"]
+        desc = max(descs.items(), key=lambda kv: kv[1])[0] if descs else ""
+        
+        # Format the display string (e.g., "Mon 02/23")
+        day_display = datetime.strptime(day_key, "%Y-%m-%d").strftime("%a %m/%d")
+        lines.append(f"{day_display}: {t}{(', ' + desc) if desc else ''}")
+    return lines
+
 def get_city_from_sheet():
+    # Reads a list of cities from Google Sheets (first column).
+    # Falls back to ["Charlotte"] if anything fails.
     """Fetch city names from Google Sheet"""
     try:
         creds = None
@@ -95,9 +196,10 @@ def get_city_from_sheet():
         return cities
     except Exception as e:
         print(f"Error reading from Google Sheet: {e}")
-        return ["Charlotte"]
+        return ["Charlotte", "Marvin, NC", "Mooresville", "Atlanta"]
 
 async def send_telegram_message(message):
+    # Sends a message to Telegram AND prints the full content to the terminal.
     """Send message to Telegram"""
     try:
         # Always print the full message to the terminal for local visibility
@@ -116,6 +218,8 @@ async def send_telegram_message(message):
 # Define your tool with real weather data
 @tool
 def get_weather(city: str) -> str:
+    # Tool function (LangChain-compatible) that fetches current weather for one city.
+    # Note: the main flow currently calls OpenWeather directly for richer formatting.
     """Get current weather for a given city."""
     try:
         if not OPENWEATHER_API_KEY:
@@ -140,7 +244,7 @@ def get_weather(city: str) -> str:
     except Exception as e:
         return f"Error getting weather for {city}: {str(e)}"
 
-# Initialize the DeepSeek model
+# Initialize the DeepSeek model (used for agent/LLM features; not required for basic weather fetch)
 if not DEEPSEEK_API_KEY:
     raise ValueError("DEEPSEEK_API_KEY is not set")
 
@@ -163,17 +267,23 @@ agent = create_tool_calling_agent(llm, [get_weather], prompt)
 # Create an agent executor
 agent_executor = AgentExecutor(agent=agent, tools=[get_weather], verbose=False)
 
-# Weather update function
+# Weather update function (single run)
+# - Loads cities from Google Sheet
+# - Normalizes them via rag_store.json
+# - Fetches current weather + optional forecast
+# - Sends one combined Telegram message
 async def hourly_weather_update():
     """Send weather update for cities from Google Sheet"""
     try:
         rag_store = load_rag_store()
         prefs = get_user_preferences(rag_store)
+        forecast_settings = get_forecast_settings(rag_store)
         units = prefs["units"]
 
         cities = get_city_from_sheet()
         weather_updates = []
         alerts = []
+        forecast_sections = []
         
         for city in cities:
             query_city, display_city = normalize_city(city, rag_store)
@@ -223,18 +333,37 @@ async def hourly_weather_update():
             wind_mph = wind_mps * 2.23694
             if wind_alert is not None and wind_mph > float(wind_alert):
                 alerts.append(f"{display_city}: high wind {wind_mph:.0f} mph")
+
+            if forecast_settings["enabled"] and city.strip().lower() in forecast_settings["cities"]:
+                resp = fetch_5day_forecast(query_city)
+                if resp.status_code != 200:
+                    try:
+                        err = resp.json().get("message", "")
+                    except Exception:
+                        err = ""
+                    if err:
+                        forecast_sections.append(f"{display_city}: forecast unavailable (HTTP {resp.status_code}): {err}")
+                    else:
+                        forecast_sections.append(f"{display_city}: forecast unavailable (HTTP {resp.status_code})")
+                else:
+                    lines = summarize_5day_forecast(resp.json(), units=units, days=forecast_settings["days"])
+                    if lines:
+                        forecast_sections.append(f"{display_city} 5-Day Forecast:\n" + "\n".join(lines))
         
         if weather_updates:
-            message = "🌤️ Weather Update:\n" + "\n".join(weather_updates)
+            message = "\n".join(weather_updates)
             if alerts:
                 message += "\n\n⚠️ Alerts:\n" + "\n".join(alerts)
-            await send_telegram_message(message)
+            if forecast_sections:
+                message += "\n\n📅 Forecast:\n" + "\n\n".join(forecast_sections)
+            await send_telegram_message(message.strip())
         else:
             await send_telegram_message("No weather data available")
     except Exception as e:
         await send_telegram_message(f"Error getting weather update: {str(e)}")
 
-# Start scheduler
+# Start function (one-shot)
+# Creates the Telegram bot, sends a startup message, then sends the weather update.
 async def start_scheduler():
     """Initialize bot, send a single test message and one weather update, then exit."""
     global telegram_bot
@@ -255,9 +384,26 @@ async def start_scheduler():
     except Exception as e:
         print(f"Warning: Could not send test message: {e}")
 
-    # Send initial weather update once
-    await hourly_weather_update()
-    print("One-time update sent. Exiting.")
+    # Start the continuous update loop
+    rag_store = load_rag_store()
+    scheduling = get_scheduling_settings(rag_store)
+    interval_hours = scheduling["interval_hours"]
+    interval_seconds = interval_hours * 3600
+
+    print(f"Starting schedule: updates every {interval_hours} hours ({interval_seconds} seconds).")
+
+    while True:
+        # Send weather update
+        await hourly_weather_update()
+        
+        # Reload rag_store and scheduling settings in case they changed
+        rag_store = load_rag_store()
+        scheduling = get_scheduling_settings(rag_store)
+        interval_hours = scheduling["interval_hours"]
+        interval_seconds = interval_hours * 3600
+        
+        print(f"Sleeping for {interval_hours} hours. Next update at ~{datetime.now().timestamp() + interval_seconds}")
+        await asyncio.sleep(interval_seconds)
 
 if __name__ == "__main__":
     print("Starting weather bot with Telegram notifications...")

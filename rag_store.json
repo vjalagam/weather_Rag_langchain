@@ -8,6 +8,14 @@
       "marvin, nc": {
         "display_name": "Marvin, NC, US",
         "query": "Marvin,US"
+      },
+      "mooresville": {
+        "display_name": "Mooresville, US",
+        "query": "Mooresville,US"
+      },
+      "atlanta": {
+        "display_name": "Atlanta, US",
+        "query": "Atlanta,US"
       }
     }
   },
@@ -17,5 +25,15 @@
     "temp_alert_above": 95,
     "wind_alert_mph": 25,
     "include_humidity": true
+  },
+  "forecast": {
+    "enabled": true,
+    "cities": [
+      "marvin, nc"
+    ],
+    "days": 5
+  },
+  "scheduling": {
+    "interval_hours": 1
   }
 }

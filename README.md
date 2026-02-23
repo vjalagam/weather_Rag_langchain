@@ -36,9 +36,12 @@ The bot operates in a continuous hourly loop with the following steps:
 - **Why**: Allows you to update the bot's track list without touching code.
 - **Benefit**: You can add/remove cities from your phone by just editing a spreadsheet.
 
-### 6. JSON RAG Store (Local Context)
-- **Why**: Stores historical data and preferred units (Celsius vs Fahrenheit).
-- **Benefit**: Acts as a "memory" for the bot to ensure consistent formatting across runs.
+### 6. JSON RAG Store (Local Context & Normalization)
+- **Why**: LLMs can sometimes get city names slightly wrong, and the OpenWeather API requires precise strings.
+- **Benefit**: 
+  - **Normalization**: Maps user-friendly names (e.g., "Marvin") to precise API queries (e.g., "Marvin, NC, US").
+  - **Dynamic Config**: Stores your preferred units (F vs C), alert thresholds (e.g., "Notify me if below 40°F"), and update intervals.
+  - **Single Source of Truth**: Allows the bot to maintain a consistent "memory" of your preferences without hard-coding them.
 
 ---
 
